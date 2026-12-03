@@ -1295,6 +1295,137 @@
                 to { transform: translateY(0); }
             }
         }
+        /* Master Admin Notification Bell & Approval Queue Modal */
+        .notif-bell-btn {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+        }
+        .notif-bell-btn.has-pending {
+            border-color: rgba(239, 68, 68, 0.55) !important;
+            background: rgba(239, 68, 68, 0.08) !important;
+            color: #dc2626 !important;
+        }
+        .notif-badge-count {
+            position: absolute;
+            top: -6px;
+            right: -6px;
+            min-width: 20px;
+            height: 20px;
+            padding: 0 5px;
+            border-radius: 999px;
+            background: linear-gradient(135deg, #ef4444, #dc2626);
+            color: #ffffff;
+            font-size: 11px;
+            font-weight: 800;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 2px 8px rgba(239, 68, 68, 0.55);
+            border: 2px solid #ffffff;
+            animation: notifBadgePulse 1.8s ease-in-out infinite;
+        }
+        .notif-badge-count.visible {
+            display: inline-flex;
+        }
+        @keyframes notifBadgePulse {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(1.12); }
+        }
+        .approval-list {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            max-height: 440px;
+            overflow-y: auto;
+            padding-right: 4px;
+        }
+        .approval-card {
+            border: 1px solid #e2e8f0;
+            border-radius: 12px;
+            padding: 13px 14px;
+            background: #ffffff;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        }
+        .approval-card.is-pending {
+            border-color: rgba(245, 158, 11, 0.5);
+            background: linear-gradient(180deg, #fffbeb 0%, #ffffff 100%);
+            box-shadow: 0 3px 12px rgba(245, 158, 11, 0.09);
+        }
+        .approval-card.is-resolved {
+            opacity: 0.72;
+            background: #f8fafc;
+        }
+        .approval-card-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+        }
+        .approval-type-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 9px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 800;
+            letter-spacing: 0.4px;
+            text-transform: uppercase;
+        }
+        .approval-type-pill.type-unban { background: #dcfce7; color: #166534; }
+        .approval-type-pill.type-unlock { background: #e0e7ff; color: #3730a3; }
+        .approval-type-pill.type-renew { background: #fef3c7; color: #92400e; }
+        .approval-status-pill {
+            font-size: 11px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+        }
+        .approval-status-pill.st-pending { background: #fef3c7; color: #b45309; }
+        .approval-status-pill.st-approved { background: #dcfce7; color: #15803d; }
+        .approval-status-pill.st-rejected { background: #fee2e2; color: #b91c1c; }
+        .approval-meta {
+            font-size: 13px;
+            color: #334155;
+            line-height: 1.45;
+        }
+        .approval-meta strong { color: #0f172a; }
+        .approval-actions {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 2px;
+        }
+        .btn-approve-req {
+            background: linear-gradient(135deg, #10b981, #059669);
+            color: #ffffff;
+            border: none;
+            padding: 6px 14px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .btn-approve-req:hover { filter: brightness(1.06); }
+        .btn-reject-req {
+            background: #fff1f2;
+            color: #be123c;
+            border: 1px solid #fecdd3;
+            padding: 6px 12px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .btn-reject-req:hover { background: #ffe4e6; }
     </style>
 </head>
 <body>
@@ -1346,6 +1477,16 @@
                         <span>👥 Resellers (<span id="resellerOnlineCountText">0 Online</span>)</span>
                     </button>
                 </div>
+
+                <!-- Super Admin Notification Bell (Approval Requests from Resellers/Clients) -->
+                <button type="button" class="btn btn-outline superadmin-only-btn notif-bell-btn" id="btnMasterNotifBell" style="display:none;" onclick="openMasterNotifModal()" title="Approval Requests mula sa Resellers / Clients (Unban, Unlock, Renew)">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+                        <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+                    </svg>
+                    <span>Requests</span>
+                    <span class="notif-badge-count" id="masterNotifBadge">0</span>
+                </button>
 
                 <!-- Super Admin Create Reseller Button -->
                 <button type="button" class="btn btn-outline" id="btnCreateResellerHeader" style="display:none;" onclick="openCreateResellerModal()" title="Gumawa ng bagong client/reseller account na may quota limit">
@@ -1722,6 +1863,25 @@
         </div>
     </div>
 
+    <!-- Master Admin Notification & Approval Requests Modal -->
+    <div class="modal-overlay" id="masterNotifModal">
+        <div class="modal-box" style="max-width: 560px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px;">
+                <div>
+                    <h2 class="modal-title" style="margin-bottom:2px;">🔔 Reseller Approval Requests</h2>
+                    <p style="font-size:12.5px; color:#64748b; margin:0;">Kailangan ng approval mo bago mag-effect ang Unban, Unlock, at Renew requests ng resellers/clients.</p>
+                </div>
+                <button type="button" class="btn btn-outline" style="padding:5px 10px; font-size:12px;" onclick="clearResolvedRequests()" title="Burahin ang mga na-approve/na-reject na history">Clear History</button>
+            </div>
+            <div id="approvalRequestsContainer" class="approval-list">
+                <div style="text-align:center; padding:28px 12px; color:#94a3b8; font-size:13px;">Walang pending request sa ngayon.</div>
+            </div>
+            <div class="modal-actions" style="margin-top:16px;">
+                <button type="button" class="btn btn-outline" onclick="closeMasterNotifModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Unified 2-Choice Login Modal (Admin vs Clients) -->
     <div class="modal-overlay" id="adminLoginModal" style="backdrop-filter: blur(10px); background: rgba(15, 23, 42, 0.82); z-index: 9999;">
         <div class="modal-box" style="max-width: 440px; padding: 32px 28px;">
@@ -1859,6 +2019,7 @@
                     btnMainGen.title = 'Gumawa ng bagong license';
                 }
                 if (btnMainGenText) btnMainGenText.textContent = 'Gumawa ng 8-Digit Code';
+                fetchApprovalRequests();
 
                 if (mobileRole && mobileSub && mobileBtn && mobileBtnText) {
                     mobileRole.textContent = '👑 MASTER ADMIN';
@@ -1910,6 +2071,7 @@
                             btnMainGen.title = '';
                         }
                         if (btnMainGenText) btnMainGenText.textContent = 'Gumawa ng 8-Digit Code';
+                fetchApprovalRequests();
                         if (mobileBtnText) mobileBtnText.textContent = '+ 8-Digit Code';
                         if (mobileBtn) mobileBtn.disabled = false;
                     }
@@ -2408,6 +2570,164 @@
             }
         });
 
+        let allApprovalRequests = [];
+        let pendingApprovalCount = 0;
+
+        function updateMasterNotifBell() {
+            const bell = document.getElementById('btnMasterNotifBell');
+            const badge = document.getElementById('masterNotifBadge');
+            if (!bell || !badge) return;
+            if (pendingApprovalCount > 0) {
+                badge.textContent = pendingApprovalCount > 99 ? '99+' : String(pendingApprovalCount);
+                badge.classList.add('visible');
+                bell.classList.add('has-pending');
+            } else {
+                badge.textContent = '0';
+                badge.classList.remove('visible');
+                bell.classList.remove('has-pending');
+            }
+        }
+
+        function formatRequestTime(ts) {
+            if (!ts) return '';
+            try {
+                return new Date(Number(ts)).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+            } catch (e) { return ''; }
+        }
+
+        function renderApprovalRequests() {
+            const container = document.getElementById('approvalRequestsContainer');
+            if (!container) return;
+            if (!allApprovalRequests || allApprovalRequests.length === 0) {
+                container.innerHTML = '<div style="text-align:center; padding:32px 12px; color:#94a3b8; font-size:13px;">Walang pending request sa ngayon.</div>';
+                return;
+            }
+            container.innerHTML = allApprovalRequests.map(req => {
+                const isPending = req.status === 'pending';
+                const typeLabel = req.type === 'unban'
+                    ? '✅ Unban Request'
+                    : (req.type === 'unlock'
+                        ? '🔓 Unlock Device'
+                        : `♻️ Renew (+${req.extendDays || 7} Days)`);
+                const typeClass = req.type === 'unban' ? 'type-unban' : (req.type === 'unlock' ? 'type-unlock' : 'type-renew');
+                const stLabel = req.status === 'pending' ? 'Pending Approval' : (req.status === 'approved' ? 'Approved' : 'Rejected');
+                const stClass = req.status === 'pending' ? 'st-pending' : (req.status === 'approved' ? 'st-approved' : 'st-rejected');
+                const deviceInfo = (req.type === 'unlock' && req.deviceId) ? `<br><span>PC ID: <code style="font-size:11.5px;">${escapeHtml(req.deviceId)}</code></span>` : '';
+                const actionsHtml = isPending ? `
+                    <div class="approval-actions">
+                        <button type="button" class="btn-reject-req" onclick="rejectApprovalRequest('${escapeHtml(req.id)}')">✕ Reject</button>
+                        <button type="button" class="btn-approve-req" onclick="approveApprovalRequest('${escapeHtml(req.id)}')">✓ Approve</button>
+                    </div>
+                ` : '';
+                return `
+                    <div class="approval-card ${isPending ? 'is-pending' : 'is-resolved'}">
+                        <div class="approval-card-top">
+                            <span class="approval-type-pill ${typeClass}">${typeLabel}</span>
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <span style="font-size:11px; color:#64748b;">${formatRequestTime(req.createdAt)}</span>
+                                <span class="approval-status-pill ${stClass}">${stLabel}</span>
+                            </div>
+                        </div>
+                        <div class="approval-meta">
+                            <div>License: <strong>#${escapeHtml(req.code)}</strong> — Customer: <strong>${escapeHtml(req.licenseClientName || 'Unknown')}</strong>${deviceInfo}</div>
+                            <div style="font-size:12px; color:#64748b; margin-top:2px;">Requested by: <strong>${escapeHtml(req.requestedByName || req.requestedBy)}</strong> (@${escapeHtml(req.requestedBy)})</div>
+                        </div>
+                        ${actionsHtml}
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function fetchApprovalRequests() {
+            if (currentRole !== 'superadmin') return;
+            try {
+                const res = await adminFetch('/api/superadmin/requests');
+                if (!res.ok) return;
+                const data = await res.json();
+                if (data.ok) {
+                    allApprovalRequests = data.requests || [];
+                    pendingApprovalCount = Number(data.pendingCount) || 0;
+                    updateMasterNotifBell();
+                    renderApprovalRequests();
+                }
+            } catch (e) {}
+        }
+
+        function openMasterNotifModal() {
+            fetchApprovalRequests();
+            const m = document.getElementById('masterNotifModal');
+            if (m) m.classList.add('open');
+        }
+
+        function closeMasterNotifModal() {
+            const m = document.getElementById('masterNotifModal');
+            if (m) m.classList.remove('open');
+        }
+
+        async function approveApprovalRequest(id) {
+            try {
+                const res = await adminFetch(`/api/superadmin/requests/${encodeURIComponent(id)}/approve`, { method: 'POST' });
+                const d = await res.json();
+                if (!res.ok || !d.ok) {
+                    showIosToast(d.error || 'Failed to approve request', '❌');
+                    return;
+                }
+                allApprovalRequests = d.requests || allApprovalRequests;
+                pendingApprovalCount = Number(d.pendingCount) || 0;
+                updateMasterNotifBell();
+                renderApprovalRequests();
+                showIosToast(d.message || 'Request Approved!', '✅');
+                fetchLicenses();
+            } catch (e) {
+                showIosToast('Approve error: ' + e.message, '❌');
+            }
+        }
+
+        async function rejectApprovalRequest(id) {
+            try {
+                const res = await adminFetch(`/api/superadmin/requests/${encodeURIComponent(id)}/reject`, { method: 'POST' });
+                const d = await res.json();
+                if (!res.ok || !d.ok) {
+                    showIosToast(d.error || 'Failed to reject request', '❌');
+                    return;
+                }
+                allApprovalRequests = d.requests || allApprovalRequests;
+                pendingApprovalCount = Number(d.pendingCount) || 0;
+                updateMasterNotifBell();
+                renderApprovalRequests();
+                showIosToast(d.message || 'Request Rejected', '🚫');
+            } catch (e) {
+                showIosToast('Reject error: ' + e.message, '❌');
+            }
+        }
+
+        async function clearResolvedRequests() {
+            try {
+                const res = await adminFetch('/api/superadmin/requests/clear-resolved', { method: 'POST' });
+                const d = await res.json();
+                if (d.ok) {
+                    allApprovalRequests = d.requests || [];
+                    pendingApprovalCount = Number(d.pendingCount) || 0;
+                    updateMasterNotifBell();
+                    renderApprovalRequests();
+                    showIosToast(d.message || 'History cleared', '🧹');
+                }
+            } catch (e) {}
+        }
+
+        socket.on('approval_requests_updated', (payload) => {
+            if (currentRole !== 'superadmin' || !payload) return;
+            allApprovalRequests = payload.requests || [];
+            pendingApprovalCount = Number(payload.pendingCount) || 0;
+            updateMasterNotifBell();
+            renderApprovalRequests();
+            if (payload.latestRequest && payload.latestRequest.status === 'pending') {
+                const lr = payload.latestRequest;
+                const act = lr.type === 'unban' ? 'Unban' : (lr.type === 'unlock' ? 'Unlock Device' : `Renew (+${lr.extendDays || 7}d)`);
+                showIosToast(`🔔 Bagong ${act} request (#${lr.code}) mula kay ${lr.requestedByName || lr.requestedBy}`, '🔔');
+            }
+        });
+
         let isRestoringFromCache = false;
         async function fetchLicenses() {
             try {
@@ -2828,7 +3148,11 @@
 
         async function toggleStatus(code) {
             try {
-                await adminFetch(`/api/admin/licenses/${code}/toggle-status`, { method: 'POST' });
+                const res = await adminFetch(`/api/admin/licenses/${code}/toggle-status`, { method: 'POST' });
+                const d = await res.json();
+                if (d && d.pendingApproval) {
+                    showIosToast(d.message || 'Naipadala na ang Unban request kay Master Admin.', '⏳');
+                }
                 fetchLicenses();
             } catch (e) {
                 alert('Action failed: ' + e.message);
@@ -2836,13 +3160,20 @@
         }
 
         async function unlockDevice(code, deviceId) {
-            if (!confirm(`Gusto mo bang alisin ang lock ng PC (${deviceId})? Papayagan nito ang customer na mag-transfer ng PC o mag-bind ng bago.`)) {
+            const confirmMsg = currentRole === 'client'
+                ? `Magpadala ng Unlock Device request kay Master Admin para sa PC (${deviceId})?`
+                : `Gusto mo bang alisin ang lock ng PC (${deviceId})? Papayagan nito ang customer na mag-transfer ng PC o mag-bind ng bago.`;
+            if (!confirm(confirmMsg)) {
                 return;
             }
             try {
                 const res = await adminFetch(`/api/admin/licenses/${code}/unlock-device`, { method: 'POST' });
                 const d = await res.json();
-                alert(d.message || 'PC Lock removed!');
+                if (d && d.pendingApproval) {
+                    showIosToast(d.message || 'Naipadala na ang Unlock request kay Master Admin.', '⏳');
+                } else {
+                    showIosToast(d.message || 'PC Lock removed!', '✓');
+                }
                 fetchLicenses();
             } catch (e) {
                 alert('Action failed: ' + e.message);
@@ -2852,7 +3183,7 @@
         async function quickRenewPrompt(code) {
             let num = 30;
             if (currentRole === 'client') {
-                if (!confirm(`I-renew ng +7 days ang license #${code}?`)) return;
+                if (!confirm(`Magpadala ng Renew (+7 days) request kay Master Admin para sa license #${code}?`)) return;
                 num = 7;
             } else {
                 const days = prompt('Ilang araw ang idaragdag sa lisensya? (hal. 7, 30, 60, 365, o 0 para sa Lifetime)', '30');
@@ -2866,7 +3197,7 @@
                     body: JSON.stringify({ extendDays: isNaN(num) ? 7 : num })
                 });
                 const d = await res.json();
-                showIosToast(d.message || 'Renewed!', '✓');
+                showIosToast(d.message || 'Renewed!', d.pendingApproval ? '⏳' : '✓');
                 fetchLicenses();
             } catch (e) {
                 showIosToast('Action failed: ' + e.message, '❌');
