@@ -2,15 +2,44 @@ require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { promisify } = require('util');
 const express = require('express');
 const { createServer } = require('http');
 const { Server } = require('socket.io');
 const { MongoClient } = require('mongodb');
 
+const scrypt = promisify(crypto.scrypt);
 const ACTIVATOR_SECRET_KEY = process.env.ACTIVATOR_SECRET_KEY || 'ZYN_ACTIVATOR_SECRET_KEY_2026';
 const CLOUD_RESPONSE_SECRET = 'ZYN_CLOUD_CHALLENGE_SIGN_2026_' + ACTIVATOR_SECRET_KEY;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'geo123';
-const ADMIN_TOKEN = crypto.createHmac('sha256', CLOUD_RESPONSE_SECRET).update('ADMIN_SESSION_' + ADMIN_PASSWORD).digest('hex');
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+const activeAdminTokens = new Map();
+const MASTER_EULER_API_KEY = process.env.EULER_API_KEY || '';
+
+if (!ADMIN_PASSWORD || ADMIN_PASSWORD.length < 16) {
+    throw new Error('Set ADMIN_PASSWORD to a unique value at least 16 characters long before starting the activator.');
+}
+if (!MASTER_EULER_API_KEY) {
+    throw new Error('Set EULER_API_KEY in the hosting environment before starting the activator.');
+}
+
+// Encrypts the Euler API key per-request for a specific verified deviceId + license code + nonce
+function createEncryptedCloudKeyEnvelope({ deviceId, code, nonce }) {
+    if (!deviceId || !code || !nonce || !MASTER_EULER_API_KEY) return null;
+    try {
+        const key = crypto.createHash('sha256').update(`${deviceId}|${code}|${nonce}|${CLOUD_RESPONSE_SECRET}`).digest();
+        const iv = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+        const enc = Buffer.concat([cipher.update(MASTER_EULER_API_KEY, 'utf8'), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        return {
+            iv: iv.toString('hex'),
+            tag: tag.toString('hex'),
+            data: enc.toString('base64')
+        };
+    } catch (e) {
+        return null;
+    }
+}
 
 function computeCloudResponseSignature({ deviceId, code, active, status, expiresAt, serverTime, nonce }) {
     const payload = [
@@ -57,11 +86,12 @@ function loadLocalDatabaseFile() {
             return {
                 licenses: Array.isArray(parsed.licenses) ? parsed.licenses : [],
                 boundDevices: (parsed.boundDevices && typeof parsed.boundDevices === 'object') ? parsed.boundDevices : {},
-                clients: Array.isArray(parsed.clients) ? parsed.clients : []
+                clients: Array.isArray(parsed.clients) ? parsed.clients : [],
+                approvalRequests: Array.isArray(parsed.approvalRequests) ? parsed.approvalRequests : []
             };
         }
     } catch (e) {}
-    return { licenses: [], boundDevices: {}, clients: [] };
+    return { licenses: [], boundDevices: {}, clients: [], approvalRequests: [] };
 }
 
 function loadDatabase() {
@@ -71,6 +101,7 @@ function loadDatabase() {
     if (!Array.isArray(inMemoryDb.licenses)) inMemoryDb.licenses = [];
     if (!inMemoryDb.boundDevices || typeof inMemoryDb.boundDevices !== 'object') inMemoryDb.boundDevices = {};
     if (!Array.isArray(inMemoryDb.clients)) inMemoryDb.clients = [];
+    if (!Array.isArray(inMemoryDb.approvalRequests)) inMemoryDb.approvalRequests = [];
     return inMemoryDb;
 }
 
@@ -85,7 +116,7 @@ function saveDatabase(db) {
     if (isMongoConnected && mongoCollection) {
         mongoCollection.updateOne(
             { _id: 'global_state' },
-            { $set: { licenses: db.licenses, boundDevices: db.boundDevices, clients: db.clients, updatedAt: Date.now() } },
+            { $set: { licenses: db.licenses, boundDevices: db.boundDevices, clients: db.clients, approvalRequests: db.approvalRequests || [], updatedAt: Date.now() } },
             { upsert: true }
         ).catch(err => {
             console.error('[Database] Error saving to MongoDB:', err.message);
@@ -117,17 +148,19 @@ async function initMongoDB() {
             inMemoryDb = {
                 licenses: doc.licenses,
                 boundDevices: doc.boundDevices || {},
-                clients: Array.isArray(doc.clients) ? doc.clients : []
+                clients: Array.isArray(doc.clients) ? doc.clients : [],
+                approvalRequests: Array.isArray(doc.approvalRequests) ? doc.approvalRequests : []
             };
             console.info(`[Database] ✓ Restored ${doc.licenses.length} licenses & ${inMemoryDb.clients.length} clients from MongoDB Atlas!`);
             broadcastAdminUpdate();
+            broadcastApprovalRequests();
         } else {
             // Seed local into cloud
             const local = loadLocalDatabaseFile();
             if (local.licenses.length > 0 || local.clients.length > 0) {
                 await mongoCollection.updateOne(
                     { _id: 'global_state' },
-                    { $set: { licenses: local.licenses, boundDevices: local.boundDevices, clients: local.clients, updatedAt: Date.now() } },
+                    { $set: { licenses: local.licenses, boundDevices: local.boundDevices, clients: local.clients, approvalRequests: local.approvalRequests || [], updatedAt: Date.now() } },
                     { upsert: true }
                 );
                 inMemoryDb = local;
@@ -158,9 +191,8 @@ function generateUnique8DigitCode(db) {
     return code;
 }
 
-app.use(express.json());
+app.use(express.json({ limit: '128kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.static(__dirname));
 
 app.get(['/', '/admin'], (req, res) => {
     const pubFile = path.join(__dirname, 'public', 'index.html');
@@ -171,16 +203,40 @@ app.get(['/', '/admin'], (req, res) => {
 // ---------------------------------------------------------------------------
 // Multi-Tier Client & Super Admin Authentication Helpers
 // ---------------------------------------------------------------------------
-function generateClientToken(client) {
-    if (!client || !client.id) return '';
-    const raw = `CLIENT_${client.username}_${client.id}_${ACTIVATOR_SECRET_KEY}`;
-    return crypto.createHmac('sha256', CLOUD_RESPONSE_SECRET).update(raw).digest('hex');
+const activeClientTokens = new Map();
+
+function issueAdminToken() {
+    const token = crypto.randomBytes(32).toString('hex');
+    activeAdminTokens.set(token, Date.now() + 12 * 60 * 60 * 1000);
+    return token;
+}
+
+function isValidAdminToken(token) {
+    const expiresAt = activeAdminTokens.get(token);
+    if (!expiresAt) return false;
+    if (expiresAt <= Date.now()) {
+        activeAdminTokens.delete(token);
+        return false;
+    }
+    return true;
+}
+
+function issueClientToken(client) {
+    const token = crypto.randomBytes(32).toString('hex');
+    activeClientTokens.set(token, { username: client.username, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
+    return token;
 }
 
 function getClientByToken(token) {
     if (!token) return null;
+    const session = activeClientTokens.get(token);
+    if (!session) return null;
+    if (session.expiresAt <= Date.now()) {
+        activeClientTokens.delete(token);
+        return null;
+    }
     const db = loadDatabase();
-    return db.clients.find(c => generateClientToken(c) === token && c.status !== 'disabled') || null;
+    return db.clients.find(c => c.username === session.username && c.status !== 'disabled') || null;
 }
 
 function getClientUsedQuota(db, username) {
@@ -194,7 +250,7 @@ function sanitizeClient(c, db) {
     return {
         id: c.id,
         username: c.username,
-        password: c.password || '', // Visible to Super Admin in client management
+        passwordSet: Boolean(c.passwordHash || c.password),
         name: c.name || c.username,
         maxLimit: limit,
         usedCount: used,
@@ -205,6 +261,58 @@ function sanitizeClient(c, db) {
         lastSeenAt: c.lastSeenAt || null,
         isOnline: !!c.isOnline
     };
+}
+
+async function hashClientPassword(password) {
+    const salt = crypto.randomBytes(16);
+    const derived = await scrypt(password, salt, 64);
+    return `scrypt$${salt.toString('base64url')}$${derived.toString('base64url')}`;
+}
+
+async function verifyClientPassword(password, stored) {
+    if (typeof stored !== 'string') return false;
+    if (!stored.startsWith('scrypt$')) return stored === password;
+    const [, saltText, hashText] = stored.split('$');
+    if (!saltText || !hashText) return false;
+    try {
+        const salt = Buffer.from(saltText, 'base64url');
+        const expected = Buffer.from(hashText, 'base64url');
+        const actual = await scrypt(password, salt, expected.length);
+        return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    } catch {
+        return false;
+    }
+}
+
+async function migrateLegacyClientPasswords(db) {
+    let changed = false;
+    for (const client of db.clients) {
+        if (typeof client.password === 'string' && !client.passwordHash) {
+            client.passwordHash = await hashClientPassword(client.password);
+            delete client.password;
+            changed = true;
+        }
+    }
+    if (changed) saveDatabase(db);
+}
+
+const loginFailures = new Map();
+function limitLoginAttempts(req, res, next) {
+    const key = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    let state = loginFailures.get(key);
+    if (!state || state.resetAt <= now) {
+        state = { count: 0, resetAt: now + 15 * 60 * 1000 };
+        loginFailures.set(key, state);
+    }
+    if (state.count >= 10) {
+        return res.status(429).json({ ok: false, error: 'Masyadong maraming login attempt. Subukan muli pagkalipas ng 15 minuto.' });
+    }
+    res.once('finish', () => {
+        if (res.statusCode === 401) state.count += 1;
+        else if (res.statusCode < 400) loginFailures.delete(key);
+    });
+    next();
 }
 
 const onlineSockets = new Map(); // socket.id -> { username, name, role }
@@ -237,23 +345,78 @@ function broadcastClientsToSuperAdmin() {
     io.to('authorized_superadmins').emit('clients_updated', sanitized);
 }
 
+function getSortedApprovalRequests(db) {
+    const list = Array.isArray(db.approvalRequests) ? db.approvalRequests : [];
+    const sorted = [...list].sort((a, b) => {
+        if (a.status === 'pending' && b.status !== 'pending') return -1;
+        if (a.status !== 'pending' && b.status === 'pending') return 1;
+        return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0);
+    });
+    const pendingCount = sorted.filter(r => r.status === 'pending').length;
+    return { requests: sorted, pendingCount };
+}
+
+function broadcastApprovalRequests(latestRequest = null) {
+    const db = loadDatabase();
+    const payload = getSortedApprovalRequests(db);
+    if (latestRequest) payload.latestRequest = latestRequest;
+    io.to('authorized_superadmins').emit('approval_requests_updated', payload);
+}
+
+function enqueueApprovalRequest(db, { type, lic, req, extendDays = null }) {
+    if (!Array.isArray(db.approvalRequests)) db.approvalRequests = [];
+    const existing = db.approvalRequests.find(
+        r => r.status === 'pending' && r.type === type && r.code === lic.code && r.requestedBy === req.authUser
+    );
+    if (existing) {
+        existing.createdAt = Date.now();
+        if (type === 'renew') existing.extendDays = extendDays;
+        saveDatabase(db);
+        broadcastApprovalRequests(existing);
+        return { request: existing, isDuplicate: true };
+    }
+
+    const newReq = {
+        id: 'req_' + crypto.randomBytes(8).toString('hex'),
+        type, // 'unban' | 'unlock' | 'renew'
+        code: lic.code,
+        licenseClientName: lic.clientName || 'Unknown',
+        deviceId: lic.boundDeviceId || null,
+        requestedBy: req.authUser,
+        requestedByName: (req.authClient && req.authClient.name) || req.authUser,
+        extendDays: type === 'renew' ? extendDays : null,
+        status: 'pending',
+        createdAt: Date.now(),
+        resolvedAt: null,
+        resolvedBy: null
+    };
+    db.approvalRequests.unshift(newReq);
+    if (db.approvalRequests.length > 200) {
+        db.approvalRequests = db.approvalRequests.slice(0, 200);
+    }
+    saveDatabase(db);
+    broadcastApprovalRequests(newReq);
+    return { request: newReq, isDuplicate: false };
+}
+
 // Socket.io connection handling with real-time presence tracking
 io.on('connection', (socket) => {
     const authenticateSocket = (clientToken) => {
         if (!clientToken) return;
         const db = loadDatabase();
 
-        if (clientToken === ADMIN_TOKEN) {
+        if (isValidAdminToken(clientToken)) {
             socket.join('authorized_superadmins');
             socket.join('authorized_admins');
             socket.emit('auth_success', { role: 'superadmin', name: 'Master Super Admin' });
             socket.emit('licenses_updated', db.licenses);
             socket.emit('clients_updated', db.clients.map(c => sanitizeClient(c, db)));
+            socket.emit('approval_requests_updated', getSortedApprovalRequests(db));
             return;
         }
 
-        const client = db.clients.find(c => generateClientToken(c) === clientToken);
-        if (client && client.status !== 'disabled') {
+        const client = getClientByToken(clientToken);
+        if (client) {
             socket.join(`client_${client.username}`);
             onlineSockets.set(socket.id, { username: client.username, name: client.name, role: 'client' });
 
@@ -311,7 +474,8 @@ io.on('connection', (socket) => {
 });
 
 // Unified Login Endpoint (Supports both Super Admin and Reseller Clients)
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', limitLoginAttempts, async (req, res) => {
+    await ensureDbReady();
     const { username, password } = req.body || {};
     const u = String(username || '').trim().toLowerCase();
     const p = String(password || '').trim();
@@ -321,16 +485,17 @@ app.post('/api/auth/login', (req, res) => {
         return res.json({
             ok: true,
             role: 'superadmin',
-            token: ADMIN_TOKEN,
+            token: issueAdminToken(),
             name: 'Master Super Admin'
         });
     }
 
     // 2. Check Reseller / Client account
     const db = loadDatabase();
-    const client = db.clients.find(c => c.username.toLowerCase() === u && c.password === p);
+    await migrateLegacyClientPasswords(db);
+    const client = db.clients.find(c => c.username.toLowerCase() === u);
 
-    if (client) {
+    if (client && await verifyClientPassword(p, client.passwordHash || client.password)) {
         if (client.status === 'disabled') {
             return res.status(403).json({ ok: false, error: 'Ang account na ito ay naka-DISABLE ng Super Admin. Makipag-ugnayan sa provider.' });
         }
@@ -339,7 +504,7 @@ app.post('/api/auth/login', (req, res) => {
         saveDatabase(db);
         broadcastClientsToSuperAdmin();
 
-        const token = generateClientToken(client);
+        const token = issueClientToken(client);
         return res.json({
             ok: true,
             role: 'client',
@@ -352,22 +517,24 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 // Backward-compatible Admin Login Endpoint
-app.post('/api/admin/login', (req, res) => {
+app.post('/api/admin/login', limitLoginAttempts, async (req, res) => {
+    await ensureDbReady();
     const { username, password } = req.body || {};
     const u = String(username || '').trim().toLowerCase();
     const p = String(password || '').trim();
 
     if (p === ADMIN_PASSWORD && (!u || u === 'admin')) {
-        return res.json({ ok: true, role: 'superadmin', token: ADMIN_TOKEN, name: 'Master Super Admin' });
+        return res.json({ ok: true, role: 'superadmin', token: issueAdminToken(), name: 'Master Super Admin' });
     }
     // Also allow client if they logged in with client password
     const db = loadDatabase();
-    const client = db.clients.find(c => (u ? c.username.toLowerCase() === u : true) && c.password === p);
-    if (client) {
+    await migrateLegacyClientPasswords(db);
+    const client = db.clients.find(c => (u ? c.username.toLowerCase() === u : true));
+    if (client && await verifyClientPassword(p, client.passwordHash || client.password)) {
         if (client.status === 'disabled') {
             return res.status(403).json({ ok: false, error: 'Ang account na ito ay naka-DISABLE ng Super Admin.' });
         }
-        const token = generateClientToken(client);
+        const token = issueClientToken(client);
         return res.json({ ok: true, role: 'client', token, client: sanitizeClient(client, db) });
     }
     return res.status(401).json({ ok: false, error: 'Maling Admin Password!' });
@@ -376,12 +543,12 @@ app.post('/api/admin/login', (req, res) => {
 // Middleware to protect /api/admin/* endpoints from unauthorized access
 function requireAdminAuth(req, res, next) {
     if (req.path === '/login') return next();
-    const token = req.headers['x-admin-token'] || req.query.token || '';
+    const token = req.headers['x-admin-token'] || '';
     if (!token) {
         return res.status(401).json({ ok: false, unauthorized: true, error: 'Unauthorized: Login required.' });
     }
 
-    if (token === ADMIN_TOKEN) {
+    if (isValidAdminToken(token)) {
         req.authRole = 'superadmin';
         req.authUser = 'admin';
         return next();
@@ -400,8 +567,8 @@ function requireAdminAuth(req, res, next) {
 }
 
 function requireSuperAdmin(req, res, next) {
-    const token = req.headers['x-admin-token'] || req.query.token || '';
-    if (token !== ADMIN_TOKEN) {
+    const token = req.headers['x-admin-token'] || '';
+    if (!isValidAdminToken(token)) {
         return res.status(403).json({ ok: false, error: 'Access denied: Super Admin master access only.' });
     }
     req.authRole = 'superadmin';
@@ -522,6 +689,7 @@ app.post('/api/license/activate', async (req, res) => {
         ok: true,
         serverTime: now,
         serverSig,
+        cloudKeyEnvelope: createEncryptedCloudKeyEnvelope({ deviceId: cleanDevice, code: lic.code, nonce }),
         message: 'Matagumpay na na-activate ang iyong device sa cloud server!',
         license: {
             code: lic.code,
@@ -641,7 +809,8 @@ app.post('/api/license/heartbeat', async (req, res) => {
         active: true,
         clientName: lic.clientName,
         status: lic.status,
-        expiresAt: lic.expiresAt
+        expiresAt: lic.expiresAt,
+        cloudKeyEnvelope: createEncryptedCloudKeyEnvelope({ deviceId: cleanDevice, code: cleanCode, nonce })
     });
 });
 
@@ -677,8 +846,8 @@ app.post('/api/superadmin/clients/create', requireSuperAdmin, async (req, res) =
     if (!/^[a-z0-9_-]+$/i.test(cleanUsername)) {
         return res.status(400).json({ ok: false, error: 'Ang username ay letters, numbers, dash (-) at underscore (_) lamang.' });
     }
-    if (!cleanPass || cleanPass.length < 4) {
-        return res.status(400).json({ ok: false, error: 'Ang password ay dapat hindi bababa sa 4 characters.' });
+    if (!cleanPass || cleanPass.length < 12) {
+        return res.status(400).json({ ok: false, error: 'Ang password ay dapat hindi bababa sa 12 characters.' });
     }
 
     const db = loadDatabase();
@@ -690,7 +859,7 @@ app.post('/api/superadmin/clients/create', requireSuperAdmin, async (req, res) =
     const newClient = {
         id: 'cli_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
         username: cleanUsername,
-        password: cleanPass,
+        passwordHash: await hashClientPassword(cleanPass),
         name: String(name || cleanUsername).trim(),
         maxLimit: limit,
         status: 'active',
@@ -722,9 +891,17 @@ app.post('/api/superadmin/clients/:id/edit', requireSuperAdmin, async (req, res)
         return res.status(404).json({ ok: false, error: 'Client account not found.' });
     }
 
+    if (password && String(password).trim().length < 12) {
+        return res.status(400).json({ ok: false, error: 'Ang bagong password ay dapat hindi bababa sa 12 characters.' });
+    }
+
     if (name) client.name = String(name).trim();
-    if (password && String(password).trim().length >= 4) {
-        client.password = String(password).trim();
+    if (password && String(password).trim().length >= 12) {
+        client.passwordHash = await hashClientPassword(String(password).trim());
+        delete client.password;
+        for (const [token, session] of activeClientTokens) {
+            if (session.username === client.username) activeClientTokens.delete(token);
+        }
     }
     if (typeof maxLimit !== 'undefined') {
         client.maxLimit = Math.max(1, parseInt(maxLimit, 10) || 1);
@@ -754,6 +931,9 @@ app.post('/api/superadmin/clients/:id/toggle-status', requireSuperAdmin, async (
 
     client.status = (client.status === 'disabled') ? 'active' : 'disabled';
     if (client.status === 'disabled') {
+        for (const [token, session] of activeClientTokens) {
+            if (session.username === client.username) activeClientTokens.delete(token);
+        }
         client.isOnline = false;
         io.in(`client_${client.username}`).disconnectSockets(true);
     }
@@ -1011,6 +1191,19 @@ app.post('/api/admin/licenses/:code/toggle-status', async (req, res) => {
     }
 
     if (lic.status === 'disabled') {
+        // Resellers/clients CANNOT directly unban — must be approved by Master Admin
+        if (req.authRole === 'client') {
+            const { request, isDuplicate } = enqueueApprovalRequest(db, { type: 'unban', lic, req });
+            return res.json({
+                ok: true,
+                pendingApproval: true,
+                status: lic.status,
+                request,
+                message: isDuplicate
+                    ? `May pending Unban request na para sa #${lic.code}. Hinihintay ang approval ni Master Admin.`
+                    : `Naipadala na ang Unban request para sa #${lic.code} kay Master Admin para ma-approve.`
+            });
+        }
         if (lic.expiresAt && Date.now() > Number(lic.expiresAt)) {
             lic.status = 'expired';
         } else {
@@ -1040,6 +1233,19 @@ app.post('/api/admin/licenses/:code/unlock-device', async (req, res) => {
 
     if (req.authRole === 'client' && lic.createdBy !== req.authUser) {
         return res.status(403).json({ ok: false, error: 'Wala kang permiso sa lisensyang ito.' });
+    }
+
+    // Resellers/clients CANNOT directly unlock device — must be approved by Master Admin
+    if (req.authRole === 'client') {
+        const { request, isDuplicate } = enqueueApprovalRequest(db, { type: 'unlock', lic, req });
+        return res.json({
+            ok: true,
+            pendingApproval: true,
+            request,
+            message: isDuplicate
+                ? `May pending Unlock Device request na para sa #${lic.code}. Hinihintay ang approval ni Master Admin.`
+                : `Naipadala na ang Unlock Device request para sa #${lic.code} kay Master Admin para ma-approve.`
+        });
     }
 
     const previousDevice = lic.boundDeviceId;
@@ -1080,6 +1286,19 @@ app.post('/api/admin/licenses/:code/renew', async (req, res) => {
         return res.status(403).json({ ok: false, error: 'Wala kang permiso sa lisensyang ito.' });
     }
 
+    // Resellers/clients CANNOT directly renew — must be approved by Master Admin
+    if (req.authRole === 'client') {
+        const { request, isDuplicate } = enqueueApprovalRequest(db, { type: 'renew', lic, req, extendDays: days });
+        return res.json({
+            ok: true,
+            pendingApproval: true,
+            request,
+            message: isDuplicate
+                ? `May pending Renew (+${days} days) request na para sa #${lic.code}. Hinihintay ang approval ni Master Admin.`
+                : `Naipadala na ang Renew (+${days} days) request para sa #${lic.code} kay Master Admin para ma-approve.`
+        });
+    }
+
     if (days === 0) {
         lic.expiresAt = null;
         lic.durationDays = 0;
@@ -1099,6 +1318,116 @@ app.post('/api/admin/licenses/:code/renew', async (req, res) => {
         expiresAt: lic.expiresAt,
         message: days === 0 ? 'Ginawang Lifetime Access ang lisensya!' : `Na-extend ng +${days} days ang lisensya.`
     });
+});
+
+// ---------------------------------------------------------------------------
+// SUPER ADMIN ONLY: APPROVAL REQUESTS QUEUE (UNBAN / UNLOCK / RENEW)
+// ---------------------------------------------------------------------------
+app.get('/api/superadmin/requests', requireSuperAdmin, async (req, res) => {
+    await ensureDbReady();
+    const db = loadDatabase();
+    return res.json({ ok: true, ...getSortedApprovalRequests(db) });
+});
+
+app.post('/api/superadmin/requests/:id/approve', requireSuperAdmin, async (req, res) => {
+    await ensureDbReady();
+    const { id } = req.params;
+    const db = loadDatabase();
+    const reqItem = (db.approvalRequests || []).find(r => r.id === id);
+
+    if (!reqItem) {
+        return res.status(404).json({ ok: false, error: 'Request not found' });
+    }
+    if (reqItem.status !== 'pending') {
+        return res.status(400).json({ ok: false, error: `Na-process na ang request na ito (${reqItem.status}).` });
+    }
+
+    const lic = db.licenses.find(l => l.code === reqItem.code);
+    if (!lic) {
+        reqItem.status = 'rejected';
+        reqItem.resolvedAt = Date.now();
+        reqItem.resolvedBy = 'superadmin';
+        saveDatabase(db);
+        broadcastApprovalRequests();
+        return res.status(404).json({ ok: false, error: 'Hindi na mahanap ang license code na ito.' });
+    }
+
+    let actionMsg = '';
+    if (reqItem.type === 'unban') {
+        if (lic.expiresAt && Date.now() > Number(lic.expiresAt)) {
+            lic.status = 'expired';
+        } else {
+            lic.status = 'active';
+        }
+        actionMsg = `Approved: Na-unban na ang license #${lic.code}.`;
+    } else if (reqItem.type === 'unlock') {
+        const previousDevice = lic.boundDeviceId;
+        lic.deviceLocked = false;
+        lic.boundDeviceId = null;
+        lic.currentTiktokUser = null;
+        lic.isLive = false;
+        if (previousDevice && db.boundDevices[previousDevice]) {
+            delete db.boundDevices[previousDevice];
+        }
+        actionMsg = `Approved: Na-unlock na ang device ng license #${lic.code}.`;
+    } else if (reqItem.type === 'renew') {
+        const days = parseInt(reqItem.extendDays, 10) || 7;
+        if (days === 0) {
+            lic.expiresAt = null;
+            lic.durationDays = 0;
+        } else {
+            const baseTime = (lic.expiresAt && lic.expiresAt > Date.now()) ? lic.expiresAt : Date.now();
+            lic.expiresAt = baseTime + days * 24 * 60 * 60 * 1000;
+            lic.durationDays = days;
+        }
+        lic.status = 'active';
+        lic.deviceLocked = false;
+        actionMsg = `Approved: Na-renew ng +${days} days ang license #${lic.code}.`;
+    } else {
+        return res.status(400).json({ ok: false, error: 'Unsupported request type' });
+    }
+
+    reqItem.status = 'approved';
+    reqItem.resolvedAt = Date.now();
+    reqItem.resolvedBy = 'superadmin';
+
+    saveDatabase(db);
+    broadcastAdminUpdate();
+    broadcastApprovalRequests();
+
+    return res.json({ ok: true, message: actionMsg, request: reqItem, ...getSortedApprovalRequests(db) });
+});
+
+app.post('/api/superadmin/requests/:id/reject', requireSuperAdmin, async (req, res) => {
+    await ensureDbReady();
+    const { id } = req.params;
+    const db = loadDatabase();
+    const reqItem = (db.approvalRequests || []).find(r => r.id === id);
+
+    if (!reqItem) {
+        return res.status(404).json({ ok: false, error: 'Request not found' });
+    }
+    if (reqItem.status !== 'pending') {
+        return res.status(400).json({ ok: false, error: `Na-process na ang request na ito (${reqItem.status}).` });
+    }
+
+    reqItem.status = 'rejected';
+    reqItem.resolvedAt = Date.now();
+    reqItem.resolvedBy = 'superadmin';
+
+    saveDatabase(db);
+    broadcastApprovalRequests();
+
+    return res.json({ ok: true, message: `Na-reject ang ${reqItem.type.toUpperCase()} request para sa #${reqItem.code}.`, request: reqItem, ...getSortedApprovalRequests(db) });
+});
+
+app.post('/api/superadmin/requests/clear-resolved', requireSuperAdmin, async (req, res) => {
+    await ensureDbReady();
+    const db = loadDatabase();
+    db.approvalRequests = (db.approvalRequests || []).filter(r => r.status === 'pending');
+    saveDatabase(db);
+    broadcastApprovalRequests();
+    return res.json({ ok: true, message: 'Na-clear na ang history ng processed requests.', ...getSortedApprovalRequests(db) });
 });
 
 // Delete license (Super Admin only)
